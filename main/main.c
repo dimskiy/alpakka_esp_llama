@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <time.h>
 #include <math.h>
 #include <string.h>
@@ -14,6 +15,7 @@
 #include <driver/gpio.h>
 #include <esp_adc/adc_oneshot.h>
 #include <nvs_flash.h>
+#include <nvs.h>
 #include <esp_random.h>
 #include <esp_netif.h>
 #include <esp_wifi.h>
@@ -22,11 +24,27 @@
 #include <esp_now.h>
 #include <esp_timer.h>
 
-#define ESPNOW_CHANNEL 9
+#define RF_CHANNEL_DEFAULT 6
+#define RF_CHANNEL_COUNT 3
+#define RF_SCAN_MAX_APS 32
+#define RF_SCAN_PASSIVE_MS 120
+#define RF_SCAN_CH_1_TO_11_BITMAP 0x0FFE
+#define RF_HB_MIN_GAP_US 100000
+#define RF_SWEEP_START_US 2000000
+#define RF_SWEEP_DWELL_US 450000
+#define RF_SWITCH_REPEAT 5
+#define RF_SWITCH_INTERVAL_US 20000
+#define RF_SWITCH_COOLDOWN_US 15000000
+#define RF_SWITCH_MIN_PKTS 50
+#define RF_SWITCH_MIN_LOST 25
+#define RF_SWITCH_LOSS_PCT 10
+#define RF_NVS_NS "rf"
+#define RF_NVS_KEY_CH "ch"
+
 #define ESPNOW_PMK "pmk1234567890123"
 #define ESPNOW_LMK "lmk1234567890123"
 
-#define TASK_STACK 2048
+#define TASK_STACK 3072
 
 #define UART_PRIMARY_PIN_TX 20
 #define UART_PRIMARY_PIN_RX 19
@@ -42,22 +60,19 @@
 #define UART_PAYLOAD_MAX_LEN 68
 
 #define AT_HID_LEN 32
+#define AT_HID_SEQ_MAGIC 0xA5
+#define AT_HID_SEQ_MAGIC_IDX 30
+#define AT_HID_SEQ_IDX 31
 #define AT_WEBUSB_LEN 64
 #define AT_BATTERY_LEN 4
 #define AT_USB_PROTOCOL_LEN 1
 #define AT_HEARTBEAT_LEN 1
 
-// #define TX_20_DB 80
-// #define TX_18_DB 72
-// #define TX_16_DB 66
-// #define TX_15_DB 60
-// #define TX_14_DB 56
-// #define TX_13_DB 52
-// #define TX_11_DB 44
-// #define TX_8_DB 34
-// #define TX_7_DB 28
-// #define TX_5_DB 20
-// #define TX_2_DB 8
+// Internal ESP-NOW-only message (not forwarded over UART to RP2040).
+#define ESP_MSG_CH_SWITCH 0xF1
+
+// TX power in 0.25 dBm units (52 = 13.00 dBm, +30% over 10 dBm setting).
+#define TX_13_DB 52
 
 #define BATTERY_INIT_SAMPLES 10
 #define BATTERY_AVERAGE_SAMPLES 10
@@ -75,6 +90,40 @@ static bool debug = false;
 static uint8_t MAC_BROADCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 static adc_oneshot_unit_handle_t adc_unit;
 static float battery_level = 0;
+
+// Dynamic channel selection state.
+typedef enum {
+    ROLE_UNKNOWN = 0,
+    ROLE_DONGLE,
+    ROLE_CONTROLLER,
+} RfRole;
+
+static const uint8_t RF_CHANNELS[RF_CHANNEL_COUNT] = {1, 6, 11};
+static volatile RfRole rf_role = ROLE_UNKNOWN;
+static uint8_t rf_current_ch = RF_CHANNEL_DEFAULT;
+static uint8_t rf_ch_order[RF_CHANNEL_COUNT] = {6, 1, 11};
+static uint8_t rf_ch_order_idx = 0;
+static bool rf_dongle_scanned = false;
+static volatile bool rf_locked = false;
+static volatile int64_t rf_last_beacon_us = 0;
+static volatile uint8_t rf_pending_ch = 0;
+static volatile bool rf_pending_ch_is_switch = false;
+static volatile uint8_t rf_last_sw_seq = 0;
+static volatile bool rf_has_sw_seq = false;
+static int64_t rf_last_hb_tx_us = 0;
+static int64_t rf_last_sweep_step_us = 0;
+static uint8_t rf_sweep_idx = 0;
+static int64_t rf_last_switch_us = 0;
+static uint8_t rf_sw_pending_ch = 0;
+static uint8_t rf_sw_remaining = 0;
+static uint8_t rf_sw_seq = 0;
+static int64_t rf_sw_next_tx_us = 0;
+
+// Dongle-side sequence loss counters for loss-triggered channel switching.
+static bool rf_has_hid_seq = false;
+static uint8_t rf_last_hid_seq = 0;
+static volatile uint32_t rf_win_rx_ok = 0;
+static volatile uint32_t rf_win_rx_lost = 0;
 
 // Diagnostics counters.
 #define DIAG_INTERVAL_US 2000000
@@ -99,13 +148,18 @@ static void diag_record_tx_err(esp_err_t err) {
     diag_tx_last_err = (int32_t)err;
 }
 
-static void diag_write_line(const char *msg, int len) {
+static char diag_buf[64];
+
+static void diag_logf(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    int len = vsnprintf(diag_buf, sizeof(diag_buf), fmt, args);
+    va_end(args);
     if (len > 0) {
-        uart_write_bytes(UART_NUM_0, msg, len);
+        if (len >= (int)sizeof(diag_buf)) len = sizeof(diag_buf) - 1;
+        uart_write_bytes(UART_NUM_0, diag_buf, len);
     }
 }
-
-static char diag_buf[64];
 
 static void diag_log_config(void) {
     int8_t tx_pwr = 0;
@@ -113,12 +167,149 @@ static void diag_log_config(void) {
     esp_wifi_get_max_tx_power(&tx_pwr);
     esp_wifi_get_ps(&ps_type);
     int abs_pwr = tx_pwr < 0 ? -tx_pwr : tx_pwr;
-    int len = snprintf(
-        diag_buf, sizeof(diag_buf),
-        "ESP-CFG: ch=%d tx=%d.%02ddBm ps=%d\n",
-        ESPNOW_CHANNEL, tx_pwr / 4, (abs_pwr % 4) * 25, (int)ps_type
-    );
-    diag_write_line(diag_buf, len);
+    diag_logf("ESP-CFG: ch=%u tx=%d.%02ddBm ps=%d\n",
+        (unsigned)rf_current_ch, tx_pwr / 4, (abs_pwr % 4) * 25, (int)ps_type);
+}
+
+static bool rf_is_valid_channel(uint8_t ch) {
+    for (uint8_t i = 0; i < RF_CHANNEL_COUNT; i++) {
+        if (RF_CHANNELS[i] == ch) return true;
+    }
+    return false;
+}
+
+static uint8_t rf_load_channel_nvs(void) {
+    nvs_handle_t nvs;
+    uint8_t ch = RF_CHANNEL_DEFAULT;
+    if (nvs_open(RF_NVS_NS, NVS_READONLY, &nvs) == ESP_OK) {
+        if (nvs_get_u8(nvs, RF_NVS_KEY_CH, &ch) != ESP_OK || !rf_is_valid_channel(ch)) {
+            ch = RF_CHANNEL_DEFAULT;
+        }
+        nvs_close(nvs);
+    }
+    return ch;
+}
+
+static void rf_save_channel_nvs(uint8_t ch) {
+    static uint8_t last_saved = 0;
+    if (ch == last_saved || !rf_is_valid_channel(ch)) return;
+    nvs_handle_t nvs;
+    if (nvs_open(RF_NVS_NS, NVS_READWRITE, &nvs) == ESP_OK) {
+        if (nvs_set_u8(nvs, RF_NVS_KEY_CH, ch) == ESP_OK && nvs_commit(nvs) == ESP_OK) {
+            last_saved = ch;
+        }
+        nvs_close(nvs);
+    }
+}
+
+static void rf_set_channel(uint8_t ch, bool persist) {
+    if (!rf_is_valid_channel(ch)) return;
+    if (esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE) == ESP_OK) {
+        rf_current_ch = ch;
+        if (persist) rf_save_channel_nvs(ch);
+    }
+}
+
+static void rf_send_ch_switch(uint8_t new_ch, uint8_t seq) {
+    uint8_t msg[3] = {ESP_MSG_CH_SWITCH, new_ch, seq};
+    esp_err_t err = esp_now_send(MAC_BROADCAST, msg, sizeof(msg));
+    diag_record_tx_err(err);
+}
+
+static void espnow_send_heartbeat(void) {
+    uint8_t message[1+AT_HEARTBEAT_LEN] = {AT_HEARTBEAT, rf_current_ch};
+    esp_err_t err_send = esp_now_send(MAC_BROADCAST, message, 1+AT_HEARTBEAT_LEN);
+    diag_record_tx_err(err_send);
+    rf_last_hb_tx_us = esp_timer_get_time();
+    if (err_send) printf("ESP: espnow_send_heartbeat error=%i\n", err_send);
+}
+
+static void rf_dongle_scan_best_channel(void) {
+    static wifi_ap_record_t aps[RF_SCAN_MAX_APS];
+    uint32_t scores[RF_CHANNEL_COUNT] = {0, 0, 0};
+    wifi_scan_config_t scan_cfg = {
+        .show_hidden = true,
+        .scan_type = WIFI_SCAN_TYPE_PASSIVE,
+        .scan_time.passive = RF_SCAN_PASSIVE_MS,
+        .channel_bitmap.ghz_2_channels = RF_SCAN_CH_1_TO_11_BITMAP,
+    };
+
+    uint16_t ap_num = RF_SCAN_MAX_APS;
+    if (esp_wifi_scan_start(&scan_cfg, true) == ESP_OK &&
+        esp_wifi_scan_get_ap_records(&ap_num, aps) == ESP_OK) {
+        for (uint16_t a = 0; a < ap_num; a++) {
+            int sig = aps[a].rssi + 100;
+            if (sig < 1) sig = 1;
+            for (uint8_t c = 0; c < RF_CHANNEL_COUNT; c++) {
+                int dist = abs((int)aps[a].primary - (int)RF_CHANNELS[c]);
+                if (dist < 5) scores[c] += (uint32_t)(sig * (5 - dist));
+            }
+        }
+    }
+
+    // Sort candidate channels from quietest (lowest score) to busiest.
+    uint8_t order[RF_CHANNEL_COUNT] = {0, 1, 2};
+    for (uint8_t i = 0; i < RF_CHANNEL_COUNT; i++) {
+        for (uint8_t j = i + 1; j < RF_CHANNEL_COUNT; j++) {
+            if (scores[order[j]] < scores[order[i]]) {
+                uint8_t tmp = order[i];
+                order[i] = order[j];
+                order[j] = tmp;
+            }
+        }
+        rf_ch_order[i] = RF_CHANNELS[order[i]];
+    }
+    rf_ch_order_idx = 0;
+    rf_set_channel(rf_ch_order[0], true);
+    rf_last_switch_us = esp_timer_get_time();
+    diag_logf("ESP-CH: 1=%lu 6=%lu 11=%lu -> ch=%u\n",
+        (unsigned long)scores[0], (unsigned long)scores[1],
+        (unsigned long)scores[2], (unsigned)rf_current_ch);
+}
+
+static void rf_manage_channel(void) {
+    int64_t now = esp_timer_get_time();
+
+    if (rf_role == ROLE_DONGLE) {
+        if (rf_sw_remaining > 0 && now >= rf_sw_next_tx_us) {
+            rf_send_ch_switch(rf_sw_pending_ch, rf_sw_seq);
+            rf_sw_remaining--;
+            rf_sw_next_tx_us = now + RF_SWITCH_INTERVAL_US;
+            if (rf_sw_remaining == 0) {
+                uint8_t old_ch = rf_current_ch;
+                rf_set_channel(rf_sw_pending_ch, true);
+                rf_last_switch_us = now;
+                espnow_send_heartbeat();
+                diag_logf("ESP-CH: sw %u->%u done\n", (unsigned)old_ch, (unsigned)rf_current_ch);
+            }
+        }
+        return;
+    }
+
+    // Controller or unknown role: apply any deferred switch/lock from RX callback.
+    uint8_t pending_ch = __atomic_exchange_n(&rf_pending_ch, 0, __ATOMIC_RELAXED);
+    if (pending_ch) {
+        bool is_sw = rf_pending_ch_is_switch;
+        rf_pending_ch_is_switch = false;
+        bool was_locked = rf_locked;
+        uint8_t old_ch = rf_current_ch;
+        rf_locked = true;
+        rf_set_channel(pending_ch, true);
+        if (!was_locked || pending_ch != old_ch) {
+            diag_logf("ESP-CH: %s ch=%u\n", is_sw ? "follow" : "lock", (unsigned)rf_current_ch);
+        }
+        return;
+    }
+
+    // Sweep candidate channels when heartbeat has not been heard recently.
+    if ((now - rf_last_beacon_us) >= RF_SWEEP_START_US) {
+        rf_locked = false;
+        if ((now - rf_last_sweep_step_us) >= RF_SWEEP_DWELL_US) {
+            rf_last_sweep_step_us = now;
+            rf_sweep_idx = (rf_sweep_idx + 1) % RF_CHANNEL_COUNT;
+            rf_set_channel(RF_CHANNELS[rf_sweep_idx], false);
+        }
+    }
 }
 
 static void diag_maybe_report(void) {
@@ -150,29 +341,34 @@ static void diag_maybe_report(void) {
     bool has_uart_or_rssi = (u_at || u_syn || rx_uerr || frm_max_ms >= 3 || rssi_min <= -80);
 
     if (has_tx_or_rx) {
-        int len = snprintf(
-            diag_buf, sizeof(diag_buf),
-            "ESP-D: tE=%lu(nm=%lu,e=%lx) cb=%lu rO=%lu uE=%lu\n",
-            (unsigned long)tx_err,
-            (unsigned long)tx_nomem,
-            (unsigned long)tx_last,
-            (unsigned long)tx_cb_fail,
-            (unsigned long)rx_over,
-            (unsigned long)u_err
-        );
-        diag_write_line(diag_buf, len);
+        diag_logf("ESP-D: tE=%lu(nm=%lu,e=%lx) cb=%lu rO=%lu uE=%lu\n",
+            (unsigned long)tx_err, (unsigned long)tx_nomem,
+            (unsigned long)tx_last, (unsigned long)tx_cb_fail,
+            (unsigned long)rx_over, (unsigned long)u_err);
     }
     if (has_uart_or_rssi) {
-        int len = snprintf(
-            diag_buf, sizeof(diag_buf),
-            "ESP-U: unk=%lu syn=%lu frm=%lums rU=%lu rssi=%ld\n",
-            (unsigned long)u_at,
-            (unsigned long)u_syn,
-            (unsigned long)frm_max_ms,
-            (unsigned long)rx_uerr,
-            (long)rssi_min
-        );
-        diag_write_line(diag_buf, len);
+        diag_logf("ESP-U: unk=%lu syn=%lu frm=%lums rU=%lu rssi=%ld\n",
+            (unsigned long)u_at, (unsigned long)u_syn,
+            (unsigned long)frm_max_ms, (unsigned long)rx_uerr, (long)rssi_min);
+    }
+
+    // Evaluate loss-triggered dynamic channel switch on the dongle.
+    if (rf_role == ROLE_DONGLE && rf_sw_remaining == 0) {
+        uint32_t ok = __atomic_exchange_n(&rf_win_rx_ok, 0, __ATOMIC_RELAXED);
+        uint32_t lost = __atomic_exchange_n(&rf_win_rx_lost, 0, __ATOMIC_RELAXED);
+        uint32_t total = ok + lost;
+        if (lost >= RF_SWITCH_MIN_LOST && total >= RF_SWITCH_MIN_PKTS &&
+            (lost * 100) >= (total * RF_SWITCH_LOSS_PCT) &&
+            (now - rf_last_switch_us) >= RF_SWITCH_COOLDOWN_US) {
+            rf_ch_order_idx = (rf_ch_order_idx + 1) % RF_CHANNEL_COUNT;
+            rf_sw_pending_ch = rf_ch_order[rf_ch_order_idx];
+            rf_sw_seq++;
+            rf_sw_remaining = RF_SWITCH_REPEAT;
+            rf_sw_next_tx_us = now;
+            diag_logf("ESP-CH: trig %u->%u loss=%lu/%lu\n",
+                (unsigned)rf_current_ch, (unsigned)rf_sw_pending_ch,
+                (unsigned long)lost, (unsigned long)total);
+        }
     }
 }
 
@@ -198,6 +394,7 @@ void print_array(uint8_t *array, uint8_t len, bool hex, bool newline) {
 
 static void wlan_init(void) {
     printf("ESP: wlan_init\n");
+    rf_current_ch = rf_load_channel_nvs();
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -205,8 +402,8 @@ static void wlan_init(void) {
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_ERROR_CHECK(esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE));
-    // ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(TX_11_DB));  // This does not seem to work, using SDK config instead.
+    ESP_ERROR_CHECK(esp_wifi_set_channel(rf_current_ch, WIFI_SECOND_CHAN_NONE));
+    ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(TX_13_DB));
 }
 
 static void espnow_send_hid(uint8_t *payload) {
@@ -225,14 +422,6 @@ static void espnow_send_webusb(uint8_t *payload) {
     if (err_send && debug) printf("ESP: espnow_send_webusb error=%i\n", err_send);
 }
 
-static void espnow_send_heartbeat(uint8_t *payload) {
-    uint8_t message[1+AT_HEARTBEAT_LEN] = {AT_HEARTBEAT, 0,};
-    memcpy(&message[1], payload, AT_HEARTBEAT_LEN);
-    esp_err_t err_send = esp_now_send(MAC_BROADCAST, message, 1+AT_HEARTBEAT_LEN);
-    diag_record_tx_err(err_send);
-    if (err_send) printf("ESP: espnow_send_heartbeat error=%i\n", err_send);
-}
-
 static void espnow_send_usb_protocol(uint8_t *payload) {
     uint8_t message[1+AT_USB_PROTOCOL_LEN] = {AT_USB_PROTOCOL, 0,};
     memcpy(&message[1], payload, AT_USB_PROTOCOL_LEN);
@@ -247,9 +436,51 @@ static void espnow_callback(
     const uint8_t *data,
     int len
 ) {
-    if (len < 0 || len > UART_PAYLOAD_MAX_LEN - 3) {
+    if (len < 1) return;
+
+    // Intercept internal ESP-NOW channel switch message (never forwarded to UART).
+    if (data[0] == ESP_MSG_CH_SWITCH && len >= 3) {
+        uint8_t new_ch = data[1];
+        uint8_t seq = data[2];
+        if (rf_is_valid_channel(new_ch) && rf_role != ROLE_DONGLE) {
+            rf_role = ROLE_CONTROLLER;
+            rf_last_beacon_us = esp_timer_get_time();
+            if (!rf_has_sw_seq || seq != rf_last_sw_seq) {
+                rf_has_sw_seq = true;
+                rf_last_sw_seq = seq;
+                rf_pending_ch_is_switch = true;
+                rf_pending_ch = new_ch;
+            }
+        }
+        return;
+    }
+
+    if (len > UART_PAYLOAD_MAX_LEN - 3) {
         __atomic_fetch_add(&diag_rx_oversize, 1, __ATOMIC_RELAXED);
         return;
+    }
+    if (data[0] == AT_HEARTBEAT && rf_role != ROLE_DONGLE) {
+        rf_role = ROLE_CONTROLLER;
+        rf_last_beacon_us = esp_timer_get_time();
+        if (len >= 2) {
+            uint8_t ch = data[1];
+            if (rf_is_valid_channel(ch) && (!rf_locked || ch != rf_current_ch)) {
+                rf_pending_ch_is_switch = false;
+                rf_pending_ch = ch;
+            }
+        }
+    }
+    if (data[0] == AT_HID && len == (1 + AT_HID_LEN) && data[1 + AT_HID_SEQ_MAGIC_IDX] == AT_HID_SEQ_MAGIC) {
+        uint8_t seq = data[1 + AT_HID_SEQ_IDX];
+        uint8_t delta = (uint8_t)(seq - rf_last_hid_seq);
+        __atomic_fetch_add(&rf_win_rx_ok, 1, __ATOMIC_RELAXED);
+        if (rf_has_hid_seq && delta > 1 && delta <= 128) {
+            __atomic_fetch_add(&rf_win_rx_lost, (uint32_t)(delta - 1), __ATOMIC_RELAXED);
+        }
+        if (!rf_has_hid_seq || (delta >= 1 && delta <= 128)) {
+            rf_has_hid_seq = true;
+            rf_last_hid_seq = seq;
+        }
     }
     if (recv_info && recv_info->rx_ctrl) {
         int32_t rssi = recv_info->rx_ctrl->rssi;
@@ -286,6 +517,7 @@ static void uart_read_task(void *pvParameters) {
     static uint8_t payload[UART_PAYLOAD_MAX_LEN] = {0,};
     int64_t frame_start_us = 0;
     while(true) {
+        rf_manage_channel();
         diag_maybe_report();
         size_t pending = 0;
         esp_err_t err_read = uart_get_buffered_data_len(UART_NUM_0, &pending);
@@ -337,10 +569,24 @@ static void uart_read_task(void *pvParameters) {
             if (complete) {
                 uint32_t elapsed = (uint32_t)(esp_timer_get_time() - frame_start_us);
                 if (elapsed > diag_uart_frame_max_us) diag_uart_frame_max_us = elapsed;
-                if (command == AT_HID) espnow_send_hid(payload);
-                else if (command == AT_WEBUSB) espnow_send_webusb(payload);
-                else if (command == AT_HEARTBEAT) espnow_send_heartbeat(payload);
-                else if (command == AT_USB_PROTOCOL) espnow_send_usb_protocol(payload);
+                if (command == AT_HID) {
+                    if (rf_role == ROLE_UNKNOWN) rf_role = ROLE_CONTROLLER;
+                    espnow_send_hid(payload);
+                } else if (command == AT_WEBUSB) {
+                    espnow_send_webusb(payload);
+                } else if (command == AT_HEARTBEAT) {
+                    rf_role = ROLE_DONGLE;
+                    if (!rf_dongle_scanned) {
+                        rf_dongle_scanned = true;
+                        rf_dongle_scan_best_channel();
+                    }
+                    // Coalesce back-to-back heartbeats queued during boot scan.
+                    if ((esp_timer_get_time() - rf_last_hb_tx_us) >= RF_HB_MIN_GAP_US) {
+                        espnow_send_heartbeat();
+                    }
+                } else if (command == AT_USB_PROTOCOL) {
+                    espnow_send_usb_protocol(payload);
+                }
                 i = 0;
                 continue;
             }
@@ -428,7 +674,7 @@ void add_peer(uint8_t* mac) {
     print_array(mac, 6, true, true);
     esp_now_peer_info_t peer = {};
     memcpy(peer.peer_addr, mac, 6);
-    peer.channel = ESPNOW_CHANNEL;
+    peer.channel = 0;  // Follow current Wi-Fi channel for dynamic channel selection.
     if (compare_mac(mac, MAC_BROADCAST)) peer.encrypt = false;
     else peer.encrypt = true;
     esp_err_t ret = esp_now_add_peer(&peer);
