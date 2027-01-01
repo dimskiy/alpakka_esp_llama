@@ -23,21 +23,20 @@
 #include <esp_mac.h>
 #include <esp_now.h>
 #include <esp_timer.h>
+#include "hid_queue.h"
+#include "rf_switch.h"
 
 #define RF_CHANNEL_DEFAULT 6
-#define RF_CHANNEL_COUNT 3
 #define RF_SCAN_MAX_APS 32
 #define RF_SCAN_PASSIVE_MS 120
 #define RF_SCAN_CH_1_TO_11_BITMAP 0x0FFE
 #define RF_HB_MIN_GAP_US 100000
-#define RF_SWEEP_START_US 2000000
+#define RF_SWEEP_START_US 1000000  // 4 missed heartbeats.
 #define RF_SWEEP_DWELL_US 450000
-#define RF_SWITCH_REPEAT 5
-#define RF_SWITCH_INTERVAL_US 20000
-#define RF_SWITCH_COOLDOWN_US 15000000
-#define RF_SWITCH_MIN_PKTS 50
-#define RF_SWITCH_MIN_LOST 25
-#define RF_SWITCH_LOSS_PCT 10
+// Channel offer: tries before moving without the confirmation of the controller.
+#define RF_OFFER_TRIES 3
+#define RF_OFFER_TIMEOUT_US 50000
+#define RF_FOLLOW_GUARD_US 1000000
 #define RF_NVS_NS "rf"
 #define RF_NVS_KEY_CH "ch"
 
@@ -60,6 +59,8 @@
 #define UART_PAYLOAD_MAX_LEN 68
 
 #define AT_HID_LEN 32
+// Set by the controller ESP: 0 or percentage of merged reports (channel is slow).
+#define AT_HID_SLOW_IDX 29
 #define AT_HID_SEQ_MAGIC 0xA5
 #define AT_HID_SEQ_MAGIC_IDX 30
 #define AT_HID_SEQ_IDX 31
@@ -73,6 +74,11 @@
 
 // TX power in 0.25 dBm units (52 = 13.00 dBm, +30% over 10 dBm setting).
 #define TX_13_DB 52
+
+// Give up waiting for the send callback after this time.
+#define HID_TX_TIMEOUT_US 50000
+// Report HID radio delay in the logs from this value.
+#define HID_TX_SLOW_US 10000
 
 #define BATTERY_INIT_SAMPLES 10
 #define BATTERY_AVERAGE_SAMPLES 10
@@ -102,30 +108,60 @@ static const uint8_t RF_CHANNELS[RF_CHANNEL_COUNT] = {1, 6, 11};
 static volatile RfRole rf_role = ROLE_UNKNOWN;
 static uint8_t rf_current_ch = RF_CHANNEL_DEFAULT;
 static uint8_t rf_ch_order[RF_CHANNEL_COUNT] = {6, 1, 11};
-static uint8_t rf_ch_order_idx = 0;
+static int64_t rf_ch_bad_us[RF_CHANNEL_COUNT] = {0,};  // Same index as rf_ch_order.
 static bool rf_dongle_scanned = false;
 static volatile bool rf_locked = false;
 static volatile int64_t rf_last_beacon_us = 0;
 static volatile uint8_t rf_pending_ch = 0;
 static volatile bool rf_pending_ch_is_switch = false;
-static volatile uint8_t rf_last_sw_seq = 0;
-static volatile bool rf_has_sw_seq = false;
+static volatile int64_t rf_follow_us = 0;
 static int64_t rf_last_hb_tx_us = 0;
 static int64_t rf_last_sweep_step_us = 0;
 static uint8_t rf_sweep_idx = 0;
 static int64_t rf_last_switch_us = 0;
-static uint8_t rf_sw_pending_ch = 0;
-static uint8_t rf_sw_remaining = 0;
-static uint8_t rf_sw_seq = 0;
-static int64_t rf_sw_next_tx_us = 0;
+static bool rf_all_bad = false;
+
+// Dongle: channel being offered to the controller (0 = none).
+typedef enum {
+    OFFER_WAITING = 0,
+    OFFER_CONFIRMED,
+    OFFER_FAILED,
+} RfOfferResult;
+static uint8_t rf_offer_ch = 0;
+static uint8_t rf_offer_tries = 0;
+static int64_t rf_offer_sent_us = 0;
+static volatile RfOfferResult rf_offer_result = OFFER_WAITING;
+
+// Dongle: address of the controller, and its latest request to change channel.
+static uint8_t rf_controller_mac[6] = {0,};
+static volatile bool rf_has_controller_mac = false;
+static volatile uint8_t rf_request_pct = 0;
+
+// Controller: request to change channel, included in every HID packet.
+static uint8_t rf_slow_windows = 0;
+static uint8_t rf_slow_pct = 0;
 
 // Dongle-side sequence loss counters for loss-triggered channel switching.
 static bool rf_has_hid_seq = false;
 static uint8_t rf_last_hid_seq = 0;
+static int64_t rf_last_hid_us = 0;
 static volatile uint32_t rf_win_rx_ok = 0;
 static volatile uint32_t rf_win_rx_lost = 0;
 
+// HID reports waiting for the radio (only accessed by uart_read_task).
+static HidQueue hid_queue = {0,};
+static uint8_t hid_tx_seq = 0;
+// Radio messages not yet confirmed by the send callback.
+static volatile int32_t tx_in_flight = 0;
+static volatile uint32_t hid_tx_queued_us = 0;  // 0 = no HID in the air.
+static int64_t tx_last_sent_us = 0;
+
 // Diagnostics counters.
+static volatile uint32_t diag_hid_delay_max_us = 0;
+static uint32_t diag_hid_reports = 0;
+static uint32_t diag_hid_merged = 0;
+static uint32_t diag_hid_dropped = 0;
+static uint32_t diag_hid_timeout = 0;
 #define DIAG_INTERVAL_US 2000000
 static volatile uint32_t diag_tx_err = 0;
 static volatile uint32_t diag_tx_nomem = 0;
@@ -146,6 +182,20 @@ static void diag_record_tx_err(esp_err_t err) {
         __atomic_fetch_add(&diag_tx_nomem, 1, __ATOMIC_RELAXED);
     }
     diag_tx_last_err = (int32_t)err;
+}
+
+// All radio messages go through here, to know when the radio is free.
+static esp_err_t espnow_send_to(const uint8_t *mac, const uint8_t *message, size_t len) {
+    tx_last_sent_us = esp_timer_get_time();
+    __atomic_fetch_add(&tx_in_flight, 1, __ATOMIC_RELAXED);
+    esp_err_t err = esp_now_send(mac, message, len);
+    if (err) __atomic_fetch_sub(&tx_in_flight, 1, __ATOMIC_RELAXED);
+    diag_record_tx_err(err);
+    return err;
+}
+
+static esp_err_t espnow_send(const uint8_t *message, size_t len) {
+    return espnow_send_to(MAC_BROADCAST, message, len);
 }
 
 static char diag_buf[64];
@@ -210,16 +260,9 @@ static void rf_set_channel(uint8_t ch, bool persist) {
     }
 }
 
-static void rf_send_ch_switch(uint8_t new_ch, uint8_t seq) {
-    uint8_t msg[3] = {ESP_MSG_CH_SWITCH, new_ch, seq};
-    esp_err_t err = esp_now_send(MAC_BROADCAST, msg, sizeof(msg));
-    diag_record_tx_err(err);
-}
-
 static void espnow_send_heartbeat(void) {
     uint8_t message[1+AT_HEARTBEAT_LEN] = {AT_HEARTBEAT, rf_current_ch};
-    esp_err_t err_send = esp_now_send(MAC_BROADCAST, message, 1+AT_HEARTBEAT_LEN);
-    diag_record_tx_err(err_send);
+    esp_err_t err_send = espnow_send(message, 1+AT_HEARTBEAT_LEN);
     rf_last_hb_tx_us = esp_timer_get_time();
     if (err_send) printf("ESP: espnow_send_heartbeat error=%i\n", err_send);
 }
@@ -259,7 +302,6 @@ static void rf_dongle_scan_best_channel(void) {
         }
         rf_ch_order[i] = RF_CHANNELS[order[i]];
     }
-    rf_ch_order_idx = 0;
     rf_set_channel(rf_ch_order[0], true);
     rf_last_switch_us = esp_timer_get_time();
     diag_logf("ESP-CH: 1=%lu 6=%lu 11=%lu -> ch=%u\n",
@@ -267,22 +309,76 @@ static void rf_dongle_scan_best_channel(void) {
         (unsigned long)scores[2], (unsigned)rf_current_ch);
 }
 
+// Offer a channel to the controller. It is addressed directly to it (not
+// broadcasted), so its radio confirms the reception by itself.
+static bool rf_send_offer(void) {
+    rf_offer_tries++;
+    if (!esp_now_is_peer_exist(rf_controller_mac)) {
+        esp_now_peer_info_t peer = {};
+        memcpy(peer.peer_addr, rf_controller_mac, 6);
+        if (esp_now_add_peer(&peer) != ESP_OK) return false;
+    }
+    uint8_t message[2] = {ESP_MSG_CH_SWITCH, rf_offer_ch};
+    rf_offer_result = OFFER_WAITING;
+    rf_offer_sent_us = esp_timer_get_time();
+    return espnow_send_to(rf_controller_mac, message, sizeof(message)) == ESP_OK;
+}
+
+static void rf_dongle_finish_switch(bool confirmed) {
+    uint8_t old_ch = rf_current_ch;
+    rf_set_channel(rf_offer_ch, false);
+    espnow_send_heartbeat();  // As soon as possible, so the controller stays.
+    rf_offer_ch = 0;
+    rf_last_switch_us = esp_timer_get_time();
+    rf_request_pct = 0;
+    rf_win_rx_ok = 0;
+    rf_win_rx_lost = 0;
+    rf_has_hid_seq = false;
+    diag_logf("ESP-CH: sw %u->%u %s try=%u\n", (unsigned)old_ch,
+        (unsigned)rf_current_ch, confirmed ? "ok" : "blind", (unsigned)rf_offer_tries);
+    rf_save_channel_nvs(rf_current_ch);
+}
+
+// Start changing the channel, unless it was changed recently.
+static void rf_dongle_leave_channel(const char *reason, uint32_t pct) {
+    int64_t now = esp_timer_get_time();
+    int64_t cooldown = rf_all_bad ? RF_SWITCH_COOLDOWN_LONG_US : RF_SWITCH_COOLDOWN_US;
+    if (rf_offer_ch || !rf_has_controller_mac || (now - rf_last_switch_us) < cooldown) return;
+    for (uint8_t i = 0; i < RF_CHANNEL_COUNT; i++) {
+        if (rf_ch_order[i] == rf_current_ch) rf_ch_bad_us[i] = now;
+    }
+    rf_offer_ch = rf_pick_next(rf_ch_order, rf_ch_bad_us, rf_current_ch, now, &rf_all_bad);
+    rf_offer_tries = 0;
+    if (!rf_send_offer()) rf_offer_result = OFFER_FAILED;
+    diag_logf("ESP-CH: trig %u->%u %s=%lu%%\n", (unsigned)rf_current_ch,
+        (unsigned)rf_offer_ch, reason, (unsigned long)pct);
+}
+
+static void rf_dongle_manage_channel(void) {
+    if (rf_offer_ch) {
+        if (rf_offer_result == OFFER_CONFIRMED) {
+            rf_dongle_finish_switch(true);
+        } else if (
+            rf_offer_result == OFFER_FAILED ||
+            (esp_timer_get_time() - rf_offer_sent_us) >= RF_OFFER_TIMEOUT_US
+        ) {
+            // The controller may have moved even if the confirmation was lost, and
+            // otherwise it will search. So in the end the dongle always moves.
+            if (rf_offer_tries >= RF_OFFER_TRIES) rf_dongle_finish_switch(false);
+            else if (!rf_send_offer()) rf_offer_result = OFFER_FAILED;
+        }
+        return;
+    }
+    if (rf_request_pct) {
+        rf_dongle_leave_channel("slow", rf_request_pct);
+    }
+}
+
 static void rf_manage_channel(void) {
     int64_t now = esp_timer_get_time();
 
     if (rf_role == ROLE_DONGLE) {
-        if (rf_sw_remaining > 0 && now >= rf_sw_next_tx_us) {
-            rf_send_ch_switch(rf_sw_pending_ch, rf_sw_seq);
-            rf_sw_remaining--;
-            rf_sw_next_tx_us = now + RF_SWITCH_INTERVAL_US;
-            if (rf_sw_remaining == 0) {
-                uint8_t old_ch = rf_current_ch;
-                rf_set_channel(rf_sw_pending_ch, true);
-                rf_last_switch_us = now;
-                espnow_send_heartbeat();
-                diag_logf("ESP-CH: sw %u->%u done\n", (unsigned)old_ch, (unsigned)rf_current_ch);
-            }
-        }
+        rf_dongle_manage_channel();
         return;
     }
 
@@ -294,10 +390,13 @@ static void rf_manage_channel(void) {
         bool was_locked = rf_locked;
         uint8_t old_ch = rf_current_ch;
         rf_locked = true;
-        rf_set_channel(pending_ch, true);
+        rf_set_channel(pending_ch, false);
+        rf_slow_windows = 0;
+        rf_slow_pct = 0;
         if (!was_locked || pending_ch != old_ch) {
             diag_logf("ESP-CH: %s ch=%u\n", is_sw ? "follow" : "lock", (unsigned)rf_current_ch);
         }
+        rf_save_channel_nvs(rf_current_ch);
         return;
     }
 
@@ -306,6 +405,10 @@ static void rf_manage_channel(void) {
         rf_locked = false;
         if ((now - rf_last_sweep_step_us) >= RF_SWEEP_DWELL_US) {
             rf_last_sweep_step_us = now;
+            // Next after the current channel, which was already listened to.
+            for (uint8_t i = 0; i < RF_CHANNEL_COUNT; i++) {
+                if (RF_CHANNELS[i] == rf_current_ch) rf_sweep_idx = i;
+            }
             rf_sweep_idx = (rf_sweep_idx + 1) % RF_CHANNEL_COUNT;
             rf_set_channel(RF_CHANNELS[rf_sweep_idx], false);
         }
@@ -352,22 +455,24 @@ static void diag_maybe_report(void) {
             (unsigned long)frm_max_ms, (unsigned long)rx_uerr, (long)rssi_min);
     }
 
-    // Evaluate loss-triggered dynamic channel switch on the dongle.
-    if (rf_role == ROLE_DONGLE && rf_sw_remaining == 0) {
+    uint32_t hid_delay = __atomic_exchange_n(&diag_hid_delay_max_us, 0, __ATOMIC_RELAXED);
+    if (hid_delay >= HID_TX_SLOW_US || diag_hid_dropped || diag_hid_timeout) {
+        diag_logf("ESP-Q: max=%lums mrg=%lu drop=%lu to=%lu\n",
+            (unsigned long)(hid_delay / 1000), (unsigned long)diag_hid_merged,
+            (unsigned long)diag_hid_dropped, (unsigned long)diag_hid_timeout);
+    }
+    // On the controller, request another channel if reports are piling up.
+    if (rf_role == ROLE_CONTROLLER) {
+        rf_slow_pct = rf_slow_evaluate(&rf_slow_windows, diag_hid_reports, diag_hid_merged);
+    }
+    diag_hid_reports = diag_hid_merged = diag_hid_dropped = diag_hid_timeout = 0;
+
+    // On the dongle, leave the channel if packets are being lost.
+    if (rf_role == ROLE_DONGLE && !rf_offer_ch) {
         uint32_t ok = __atomic_exchange_n(&rf_win_rx_ok, 0, __ATOMIC_RELAXED);
         uint32_t lost = __atomic_exchange_n(&rf_win_rx_lost, 0, __ATOMIC_RELAXED);
-        uint32_t total = ok + lost;
-        if (lost >= RF_SWITCH_MIN_LOST && total >= RF_SWITCH_MIN_PKTS &&
-            (lost * 100) >= (total * RF_SWITCH_LOSS_PCT) &&
-            (now - rf_last_switch_us) >= RF_SWITCH_COOLDOWN_US) {
-            rf_ch_order_idx = (rf_ch_order_idx + 1) % RF_CHANNEL_COUNT;
-            rf_sw_pending_ch = rf_ch_order[rf_ch_order_idx];
-            rf_sw_seq++;
-            rf_sw_remaining = RF_SWITCH_REPEAT;
-            rf_sw_next_tx_us = now;
-            diag_logf("ESP-CH: trig %u->%u loss=%lu/%lu\n",
-                (unsigned)rf_current_ch, (unsigned)rf_sw_pending_ch,
-                (unsigned long)lost, (unsigned long)total);
+        if (rf_is_lossy(ok, lost)) {
+            rf_dongle_leave_channel("loss", lost * 100 / (ok + lost));
         }
     }
 }
@@ -376,7 +481,18 @@ static void espnow_send_callback(
     const esp_now_send_info_t *tx_info,
     esp_now_send_status_t status
 ) {
-    (void)tx_info;
+    if (tx_info && memcmp(tx_info->des_addr, MAC_BROADCAST, 6) != 0) {
+        // Only channel offers are not broadcasted.
+        rf_offer_result = status == ESP_NOW_SEND_SUCCESS ? OFFER_CONFIRMED : OFFER_FAILED;
+    }
+    int32_t in_flight = __atomic_load_n(&tx_in_flight, __ATOMIC_RELAXED);
+    if (in_flight > 0) __atomic_fetch_sub(&tx_in_flight, 1, __ATOMIC_RELAXED);
+    uint32_t queued_us = hid_tx_queued_us;
+    if (queued_us && in_flight <= 1) {
+        uint32_t delay = (uint32_t)esp_timer_get_time() - queued_us;
+        if (delay > diag_hid_delay_max_us) diag_hid_delay_max_us = delay;
+        hid_tx_queued_us = 0;
+    }
     if (status != ESP_NOW_SEND_SUCCESS) {
         __atomic_fetch_add(&diag_tx_cb_fail, 1, __ATOMIC_RELAXED);
     }
@@ -406,27 +522,52 @@ static void wlan_init(void) {
     ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(TX_13_DB));
 }
 
-static void espnow_send_hid(uint8_t *payload) {
+static void espnow_queue_hid(uint8_t *payload) {
+    diag_hid_reports++;
+    HidPushResult result = hid_queue_push(&hid_queue, payload, esp_timer_get_time());
+    if (result == HID_PUSH_MERGED) diag_hid_merged++;
+    if (result == HID_PUSH_DROPPED) diag_hid_dropped++;
+}
+
+// Send the next HID report, only if the radio is done with the previous message.
+static void espnow_send_hid_pending(void) {
+    if (hid_queue.count == 0) return;
+    int64_t now = esp_timer_get_time();
+    if (__atomic_load_n(&tx_in_flight, __ATOMIC_RELAXED) > 0) {
+        if ((now - tx_last_sent_us) < HID_TX_TIMEOUT_US) return;
+        // Send callback never arrived, do not block forever.
+        __atomic_store_n(&tx_in_flight, 0, __ATOMIC_RELAXED);
+        diag_hid_timeout++;
+    }
+    HidEntry *entry = &hid_queue.entries[0];
     uint8_t message[1+AT_HID_LEN] = {AT_HID, 0,};
-    memcpy(&message[1], payload, AT_HID_LEN);
-    esp_err_t err_send = esp_now_send(MAC_BROADCAST, message, 1+AT_HID_LEN);
-    diag_record_tx_err(err_send);
-    if (err_send && debug) printf("ESP: espnow_send_hid error=%i\n", err_send);
+    memcpy(&message[1], entry->payload, AT_HID_LEN);
+    // Number the packets actually sent, so merged reports do not count as lost.
+    if (message[1+AT_HID_SEQ_MAGIC_IDX] == AT_HID_SEQ_MAGIC) {
+        message[1+AT_HID_SEQ_IDX] = hid_tx_seq;
+        message[1+AT_HID_SLOW_IDX] = rf_slow_pct;
+    }
+    hid_tx_queued_us = (uint32_t)entry->queued_us | 1;
+    if (espnow_send(message, 1+AT_HID_LEN) == ESP_OK) {
+        hid_tx_seq++;
+        hid_queue_pop(&hid_queue);
+    } else {
+        hid_tx_queued_us = 0;  // Keep the report, it is retried later.
+        vTaskDelay(1);
+    }
 }
 
 static void espnow_send_webusb(uint8_t *payload) {
     uint8_t message[1+AT_WEBUSB_LEN] = {AT_WEBUSB, 0,};
     memcpy(&message[1], payload, AT_WEBUSB_LEN);
-    esp_err_t err_send = esp_now_send(MAC_BROADCAST, message, 1+AT_WEBUSB_LEN);
-    diag_record_tx_err(err_send);
+    esp_err_t err_send = espnow_send(message, 1+AT_WEBUSB_LEN);
     if (err_send && debug) printf("ESP: espnow_send_webusb error=%i\n", err_send);
 }
 
 static void espnow_send_usb_protocol(uint8_t *payload) {
     uint8_t message[1+AT_USB_PROTOCOL_LEN] = {AT_USB_PROTOCOL, 0,};
     memcpy(&message[1], payload, AT_USB_PROTOCOL_LEN);
-    esp_err_t err_send = esp_now_send(MAC_BROADCAST, message, 1+AT_USB_PROTOCOL_LEN);
-    diag_record_tx_err(err_send);
+    esp_err_t err_send = espnow_send(message, 1+AT_USB_PROTOCOL_LEN);
     if (err_send) printf("ESP: espnow_send_usb_protocol error=%i\n", err_send);
 }
 
@@ -438,19 +579,15 @@ static void espnow_callback(
 ) {
     if (len < 1) return;
 
-    // Intercept internal ESP-NOW channel switch message (never forwarded to UART).
-    if (data[0] == ESP_MSG_CH_SWITCH && len >= 3) {
-        uint8_t new_ch = data[1];
-        uint8_t seq = data[2];
-        if (rf_is_valid_channel(new_ch) && rf_role != ROLE_DONGLE) {
+    // Channel offered by the dongle (never forwarded to UART). At this point the
+    // radio already confirmed the reception, so switch right away.
+    if (data[0] == ESP_MSG_CH_SWITCH) {
+        if (len >= 2 && rf_role != ROLE_DONGLE) {
             rf_role = ROLE_CONTROLLER;
             rf_last_beacon_us = esp_timer_get_time();
-            if (!rf_has_sw_seq || seq != rf_last_sw_seq) {
-                rf_has_sw_seq = true;
-                rf_last_sw_seq = seq;
-                rf_pending_ch_is_switch = true;
-                rf_pending_ch = new_ch;
-            }
+            rf_follow_us = rf_last_beacon_us;
+            rf_pending_ch_is_switch = true;
+            rf_pending_ch = data[1];
         }
         return;
     }
@@ -461,7 +598,11 @@ static void espnow_callback(
     }
     if (data[0] == AT_HEARTBEAT && rf_role != ROLE_DONGLE) {
         rf_role = ROLE_CONTROLLER;
-        rf_last_beacon_us = esp_timer_get_time();
+        int64_t now = esp_timer_get_time();
+        // Right after a switch, ignore late heartbeats from the previous channel.
+        bool guard = rf_follow_us && (now - rf_follow_us) < RF_FOLLOW_GUARD_US;
+        if (guard && len >= 2 && (rf_pending_ch || data[1] != rf_current_ch)) return;
+        rf_last_beacon_us = now;
         if (len >= 2) {
             uint8_t ch = data[1];
             if (rf_is_valid_channel(ch) && (!rf_locked || ch != rf_current_ch)) {
@@ -473,6 +614,15 @@ static void espnow_callback(
     if (data[0] == AT_HID && len == (1 + AT_HID_LEN) && data[1 + AT_HID_SEQ_MAGIC_IDX] == AT_HID_SEQ_MAGIC) {
         uint8_t seq = data[1 + AT_HID_SEQ_IDX];
         uint8_t delta = (uint8_t)(seq - rf_last_hid_seq);
+        int64_t now = esp_timer_get_time();
+        // After a long silence the controller may have been restarted.
+        if ((now - rf_last_hid_us) > 500000) rf_has_hid_seq = false;
+        rf_last_hid_us = now;
+        if (recv_info && recv_info->src_addr && !rf_offer_ch) {
+            memcpy(rf_controller_mac, recv_info->src_addr, 6);
+            rf_has_controller_mac = true;
+        }
+        rf_request_pct = data[1 + AT_HID_SLOW_IDX];
         __atomic_fetch_add(&rf_win_rx_ok, 1, __ATOMIC_RELAXED);
         if (rf_has_hid_seq && delta > 1 && delta <= 128) {
             __atomic_fetch_add(&rf_win_rx_lost, (uint32_t)(delta - 1), __ATOMIC_RELAXED);
@@ -517,6 +667,7 @@ static void uart_read_task(void *pvParameters) {
     static uint8_t payload[UART_PAYLOAD_MAX_LEN] = {0,};
     int64_t frame_start_us = 0;
     while(true) {
+        espnow_send_hid_pending();
         rf_manage_channel();
         diag_maybe_report();
         size_t pending = 0;
@@ -571,7 +722,7 @@ static void uart_read_task(void *pvParameters) {
                 if (elapsed > diag_uart_frame_max_us) diag_uart_frame_max_us = elapsed;
                 if (command == AT_HID) {
                     if (rf_role == ROLE_UNKNOWN) rf_role = ROLE_CONTROLLER;
-                    espnow_send_hid(payload);
+                    espnow_queue_hid(payload);
                 } else if (command == AT_WEBUSB) {
                     espnow_send_webusb(payload);
                 } else if (command == AT_HEARTBEAT) {
