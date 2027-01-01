@@ -164,33 +164,18 @@ static uint32_t diag_hid_dropped = 0;
 static uint32_t diag_hid_timeout = 0;
 #define DIAG_INTERVAL_US 2000000
 static volatile uint32_t diag_tx_err = 0;
-static volatile uint32_t diag_tx_nomem = 0;
-static volatile int32_t diag_tx_last_err = 0;
 static volatile uint32_t diag_tx_cb_fail = 0;
-static volatile uint32_t diag_rx_oversize = 0;
-static volatile uint32_t diag_rx_uart_err = 0;
 static volatile int32_t diag_rx_rssi_min = 0;
-static volatile uint32_t diag_uart_read_err = 0;
-static volatile uint32_t diag_uart_sync_fail = 0;
-static volatile uint32_t diag_uart_unknown_at = 0;
-static volatile uint32_t diag_uart_frame_max_us = 0;
-
-static void diag_record_tx_err(esp_err_t err) {
-    if (!err) return;
-    __atomic_fetch_add(&diag_tx_err, 1, __ATOMIC_RELAXED);
-    if (err == ESP_ERR_ESPNOW_NO_MEM) {
-        __atomic_fetch_add(&diag_tx_nomem, 1, __ATOMIC_RELAXED);
-    }
-    diag_tx_last_err = (int32_t)err;
-}
 
 // All radio messages go through here, to know when the radio is free.
 static esp_err_t espnow_send_to(const uint8_t *mac, const uint8_t *message, size_t len) {
     tx_last_sent_us = esp_timer_get_time();
     __atomic_fetch_add(&tx_in_flight, 1, __ATOMIC_RELAXED);
     esp_err_t err = esp_now_send(mac, message, len);
-    if (err) __atomic_fetch_sub(&tx_in_flight, 1, __ATOMIC_RELAXED);
-    diag_record_tx_err(err);
+    if (err) {
+        __atomic_fetch_sub(&tx_in_flight, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&diag_tx_err, 1, __ATOMIC_RELAXED);
+    }
     return err;
 }
 
@@ -209,16 +194,6 @@ static void diag_logf(const char *fmt, ...) {
         if (len >= (int)sizeof(diag_buf)) len = sizeof(diag_buf) - 1;
         uart_write_bytes(UART_NUM_0, diag_buf, len);
     }
-}
-
-static void diag_log_config(void) {
-    int8_t tx_pwr = 0;
-    wifi_ps_type_t ps_type = WIFI_PS_NONE;
-    esp_wifi_get_max_tx_power(&tx_pwr);
-    esp_wifi_get_ps(&ps_type);
-    int abs_pwr = tx_pwr < 0 ? -tx_pwr : tx_pwr;
-    diag_logf("ESP-CFG: ch=%u tx=%d.%02ddBm ps=%d\n",
-        (unsigned)rf_current_ch, tx_pwr / 4, (abs_pwr % 4) * 25, (int)ps_type);
 }
 
 static bool rf_is_valid_channel(uint8_t ch) {
@@ -417,44 +392,18 @@ static void rf_manage_channel(void) {
 
 static void diag_maybe_report(void) {
     static int64_t last_report_us = 0;
-    static bool cfg_logged = false;
     int64_t now = esp_timer_get_time();
-
-    if (!cfg_logged && now >= 500000) {
-        cfg_logged = true;
-        diag_log_config();
-    }
 
     if ((now - last_report_us) < DIAG_INTERVAL_US) return;
     last_report_us = now;
 
     uint32_t tx_err = __atomic_exchange_n(&diag_tx_err, 0, __ATOMIC_RELAXED);
-    uint32_t tx_nomem = __atomic_exchange_n(&diag_tx_nomem, 0, __ATOMIC_RELAXED);
-    int32_t tx_last = __atomic_exchange_n(&diag_tx_last_err, 0, __ATOMIC_RELAXED);
     uint32_t tx_cb_fail = __atomic_exchange_n(&diag_tx_cb_fail, 0, __ATOMIC_RELAXED);
-    uint32_t rx_over = __atomic_exchange_n(&diag_rx_oversize, 0, __ATOMIC_RELAXED);
-    uint32_t rx_uerr = __atomic_exchange_n(&diag_rx_uart_err, 0, __ATOMIC_RELAXED);
     int32_t rssi_min = __atomic_exchange_n(&diag_rx_rssi_min, 0, __ATOMIC_RELAXED);
-    uint32_t u_err = __atomic_exchange_n(&diag_uart_read_err, 0, __ATOMIC_RELAXED);
-    uint32_t u_syn = __atomic_exchange_n(&diag_uart_sync_fail, 0, __ATOMIC_RELAXED);
-    uint32_t u_at = __atomic_exchange_n(&diag_uart_unknown_at, 0, __ATOMIC_RELAXED);
-    uint32_t frm_max_ms = __atomic_exchange_n(&diag_uart_frame_max_us, 0, __ATOMIC_RELAXED) / 1000;
-
-    bool has_tx_or_rx = (tx_err || tx_cb_fail || rx_over || u_err);
-    bool has_uart_or_rssi = (u_at || u_syn || rx_uerr || frm_max_ms >= 3 || rssi_min <= -80);
-
-    if (has_tx_or_rx) {
-        diag_logf("ESP-D: tE=%lu(nm=%lu,e=%lx) cb=%lu rO=%lu uE=%lu\n",
-            (unsigned long)tx_err, (unsigned long)tx_nomem,
-            (unsigned long)tx_last, (unsigned long)tx_cb_fail,
-            (unsigned long)rx_over, (unsigned long)u_err);
+    if (tx_err || tx_cb_fail || rssi_min <= -80) {
+        diag_logf("ESP-D: tE=%lu cb=%lu rssi=%ld\n",
+            (unsigned long)tx_err, (unsigned long)tx_cb_fail, (long)rssi_min);
     }
-    if (has_uart_or_rssi) {
-        diag_logf("ESP-U: unk=%lu syn=%lu frm=%lums rU=%lu rssi=%ld\n",
-            (unsigned long)u_at, (unsigned long)u_syn,
-            (unsigned long)frm_max_ms, (unsigned long)rx_uerr, (long)rssi_min);
-    }
-
     uint32_t hid_delay = __atomic_exchange_n(&diag_hid_delay_max_us, 0, __ATOMIC_RELAXED);
     if (hid_delay >= HID_TX_SLOW_US || diag_hid_dropped || diag_hid_timeout) {
         diag_logf("ESP-Q: max=%lums mrg=%lu drop=%lu to=%lu\n",
@@ -548,10 +497,12 @@ static void espnow_send_hid_pending(void) {
         message[1+AT_HID_SLOW_IDX] = rf_slow_pct;
     }
     hid_tx_queued_us = (uint32_t)entry->queued_us | 1;
-    if (espnow_send(message, 1+AT_HID_LEN) == ESP_OK) {
+    esp_err_t err_send = espnow_send(message, 1+AT_HID_LEN);
+    if (!err_send) {
         hid_tx_seq++;
         hid_queue_pop(&hid_queue);
     } else {
+        if (debug) printf("ESP: espnow_send_hid error=%i\n", err_send);
         hid_tx_queued_us = 0;  // Keep the report, it is retried later.
         vTaskDelay(1);
     }
@@ -592,10 +543,7 @@ static void espnow_callback(
         return;
     }
 
-    if (len > UART_PAYLOAD_MAX_LEN - 3) {
-        __atomic_fetch_add(&diag_rx_oversize, 1, __ATOMIC_RELAXED);
-        return;
-    }
+    if (len > UART_PAYLOAD_MAX_LEN - 3) return;
     if (data[0] == AT_HEARTBEAT && rf_role != ROLE_DONGLE) {
         rf_role = ROLE_CONTROLLER;
         int64_t now = esp_timer_get_time();
@@ -640,9 +588,7 @@ static void espnow_callback(
     memcpy(&message[3], data, len);
     uint8_t message_len = 3 + len;
     int sent = uart_write_bytes(UART_NUM_0, message, message_len);
-    if (sent != message_len) {
-        __atomic_fetch_add(&diag_rx_uart_err, 1, __ATOMIC_RELAXED);
-    }
+    if (sent != message_len) printf("ESP: uart_write_bytes error\n");
 }
 
 static void uart_init() {
@@ -665,16 +611,13 @@ static void uart_read_task(void *pvParameters) {
     static uint8_t i = 0;
     static uint8_t command = 0;
     static uint8_t payload[UART_PAYLOAD_MAX_LEN] = {0,};
-    int64_t frame_start_us = 0;
     while(true) {
         espnow_send_hid_pending();
         rf_manage_channel();
         diag_maybe_report();
         size_t pending = 0;
         esp_err_t err_read = uart_get_buffered_data_len(UART_NUM_0, &pending);
-        if (err_read) {
-            __atomic_fetch_add(&diag_uart_read_err, 1, __ATOMIC_RELAXED);
-        }
+        if (err_read) printf("ESP: uart_get_buffered_data_len error=%i\n", err_read);
         if (pending == 0) {
             vTaskDelay(1);
             continue;
@@ -689,10 +632,8 @@ static void uart_read_task(void *pvParameters) {
                 (i==1 && c==UART_CONTROL_1) ||
                 (i==2 && c==UART_CONTROL_2)
             ) {
-                if (i == 0) frame_start_us = esp_timer_get_time();
                 i += 1;
             } else {
-                if (i > 0) __atomic_fetch_add(&diag_uart_sync_fail, 1, __ATOMIC_RELAXED);
                 i = 0;
             }
         }
@@ -703,7 +644,7 @@ static void uart_read_task(void *pvParameters) {
                 i += 1;
             } else {
                 i = 0;
-                __atomic_fetch_add(&diag_uart_unknown_at, 1, __ATOMIC_RELAXED);
+                printf("ESP: AT command unknown (%i)\n", c);
             }
         }
         // Get payload.
@@ -718,8 +659,6 @@ static void uart_read_task(void *pvParameters) {
                 (command==AT_USB_PROTOCOL && i==UART_HEADER_LEN+AT_USB_PROTOCOL_LEN)
             );
             if (complete) {
-                uint32_t elapsed = (uint32_t)(esp_timer_get_time() - frame_start_us);
-                if (elapsed > diag_uart_frame_max_us) diag_uart_frame_max_us = elapsed;
                 if (command == AT_HID) {
                     if (rf_role == ROLE_UNKNOWN) rf_role = ROLE_CONTROLLER;
                     espnow_queue_hid(payload);
